@@ -29,6 +29,24 @@ class _ResolvedUrl {
 /// 支持后台播放、锁屏 / 通知媒体控制（Android/macOS）、
 /// 播放队列（自动切歌 / 手动上下曲 / 指定曲目）、四种播放模式与平滑进度流。
 class NcmAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
+  /// 系统级媒体能力：通知栏、锁屏、车载与蓝牙设备据此判断 App 能响应哪些
+  /// 控制。[controls] 只描述可点击按钮，部分车机/耳机按 PlaybackState 的
+  /// actions 能力协商，缺位时上一曲/下一曲按键不会转发给本 App。
+  static const Set<MediaAction> _systemActions = {
+    MediaAction.play,
+    MediaAction.pause,
+    MediaAction.playPause,
+    MediaAction.skipToPrevious,
+    MediaAction.skipToNext,
+    MediaAction.seek,
+  };
+
+  List<MediaControl> _playbackControls(bool playing) => [
+        MediaControl.skipToPrevious,
+        playing ? MediaControl.pause : MediaControl.play,
+        MediaControl.skipToNext,
+      ];
+
   /// 播放器实例。**可重建**：ColorOS 等激进后台管控会在长时间挂起后冻结或
   /// 回收底层 ExoPlayer，此时旧实例的 play()/setUrl() Future 可能永不返回；
   /// 复用旧实例重装载同样会卡死。自愈流程必须销毁换新实例（见 [_rebuildPlayer]）。
@@ -67,6 +85,27 @@ class NcmAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
   final List<Song> _queue = [];
   int _queueIndex = -1;
   PlayMode _playMode = PlayMode.sequential;
+
+  // ── iOS 后台连续播放：原生滚动队列 ─────────────────────────────────────
+  // 锁屏后 iOS 会挂起 Flutter 的 Dart isolate，依赖 Dart 监听 completed 再
+  // 切下一曲的链路随之失效（表现为「必须回到前台才自动播下一曲」）。修复：
+  // 把「当前曲 + 后续若干首」预加载进 ConcatenatingAudioSource，其 iOS 底层
+  // 是 AVQueuePlayer——当前曲播完由原生层自动推进下一曲，不需要 Dart 参与。
+  /// 原生队列源（null 表示尚未装载）。
+  ConcatenatingAudioSource? _nativeQueue;
+
+  /// 原生队列每个位置对应的 [_queue] 下标。解析失败的曲目会被跳过（原生
+  /// 队列不允许空洞），因此不能直接用「窗口起始 + 原生 index」换算。
+  List<int> _nativeQueueSongIndex = [];
+
+  /// 原生队列播放下标流订阅。Dart 活跃时用它同步 UI/历史/统计并补充队列；
+  /// Dart 被挂起时不回调，但原生层已能独立连播窗口内曲目。
+  StreamSubscription<int?>? _nativeIndexSub;
+
+  /// 单次预加载的曲目数。锁屏挂起期间 Dart 无法补充队列，故取一个能覆盖
+  /// 典型锁屏时长的值（8 首 ≈ 30 分钟）。受网易云直链有效期（约 20 分钟）
+  /// 限制，过大的窗口末段音源可能在播到前过期，8 是覆盖与失效的折中。
+  static const int _nativeWindowSize = 8;
 
   /// 音源解析回调（main 注入 api.songUrl），handler 不直接依赖 HTTP 层。
   Future<String?> Function(int songId)? urlResolver;
@@ -263,6 +302,12 @@ class NcmAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
     this.engineCallTimeout = const Duration(seconds: 2),
   }) {
     _bindPlayer();
+    // 冷启动时也要让系统知道本 App 可响应媒体键：即使尚未起播，锁屏/车机/
+    // 蓝牙控制面板也不应因初始 PlaybackState 为空而隐藏或不转发控制。
+    playbackState.add(PlaybackState(
+      controls: _playbackControls(false),
+      systemActions: _systemActions,
+    ));
     _queueController.add(const QueueSnapshot([], -1));
   }
 
@@ -283,6 +328,12 @@ class NcmAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
     _positionSub = _player.positionStream.listen(_positionController.add,
         onError: (Object _, StackTrace __) {});
     _bufferedSub = _player.bufferedPositionStream.listen(_bufferedController.add,
+        onError: (Object _, StackTrace __) {});
+    // 原生队列推进到下一曲时同步 Dart 侧状态（队列下标/媒体项/历史/统计）。
+    // 锁屏后该回调可能不执行，但原生层已自动切歌，回前台由
+    // reactivateForForeground 兜底对账。
+    _nativeIndexSub?.cancel();
+    _nativeIndexSub = _player.currentIndexStream.listen(_onNativeIndex,
         onError: (Object _, StackTrace __) {});
   }
 
@@ -470,11 +521,8 @@ class NcmAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
     // 系统通知里仍显示旧图标直到真实播放事件到达。
     playbackState.add(playbackState.value.copyWith(
       playing: playing,
-      controls: [
-        MediaControl.skipToPrevious,
-        playing ? MediaControl.pause : MediaControl.play,
-        MediaControl.skipToNext,
-      ],
+      controls: _playbackControls(playing),
+      systemActions: _systemActions,
     ));
   }
 
@@ -540,12 +588,8 @@ class NcmAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
     }
     final showingPlaying = _playIntent ?? actualPlaying;
     playbackState.add(playbackState.value.copyWith(
-      controls: [
-        MediaControl.skipToPrevious,
-        showingPlaying ? MediaControl.pause : MediaControl.play,
-        MediaControl.skipToNext,
-      ],
-      systemActions: const {MediaAction.seek},
+      controls: _playbackControls(showingPlaying),
+      systemActions: _systemActions,
       // 与音源归属联动：平台层报错后 just_audio 的 playing 标志可能卡在
       // true（与实际发声脱节），后续任何播放事件都会把播放态刷回去。
       // 无有效音源（_loadedSongId 为空）或处于「假播放」可疑停滞（play()
@@ -638,14 +682,115 @@ class NcmAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
   }
 
   /// 装载音源：file:// 开头走本地文件（已下载歌曲的应用内缓存），
-  /// 其余走网络 URL。本地文件不存在时由 setFilePath 抛错，
-  /// 走既有的「强刷重解析」兜底（重解析经 urlResolver 会再次自愈/回退网络）。
+  /// 其余走网络 URL。
+  ///
+  /// 后台切歌修复：不再用单曲 setUrl/setFilePath，而是构建一个原生队列
+  /// （ConcatenatingAudioSource，iOS 底层为 AVQueuePlayer）。初始只放当前曲，
+  /// 保证起播延迟不变；后续曲目由 [_fillQueueAhead] 后台异步追加。
+  /// 这样锁屏后即便 Dart isolate 被挂起，原生层也能在当前曲播完后自动推进
+  /// 下一曲，无需等待 Dart 的 completed 回调。
   Future<void> _loadSource(String url) async {
-    if (url.startsWith('file:')) {
-      await _player.setFilePath(Uri.parse(url).toFilePath());
-    } else {
-      await _player.setUrl(url);
+    final queue = ConcatenatingAudioSource(
+      children: [_audioSourceOf(url)],
+      useLazyPreparation: true,
+    );
+    _nativeQueue = queue;
+    _nativeQueueSongIndex = [_queueIndex];
+    await _player.setAudioSource(queue, initialIndex: 0);
+    // 单曲循环交给原生 LoopMode.one：播完由原生层重播，完全不依赖 Dart。
+    // 其余模式由 Dart 的 _advance 决定，这里显式关掉原生 loop 避免打架。
+    await _player.setLoopMode(
+      _playMode == PlayMode.repeatOne ? LoopMode.one : LoopMode.off,
+    );
+    // 后台异步填充后续曲目，不 await、不阻塞当前曲起播。
+    unawaited(_fillQueueAhead(_queueIndex, queue));
+  }
+
+  /// URL → just_audio 音源。file:// 走本地文件，其余走网络 URI。
+  AudioSource _audioSourceOf(String url) => url.startsWith('file:')
+      ? AudioSource.file(Uri.parse(url).toFilePath())
+      : AudioSource.uri(Uri.parse(url));
+
+  /// 后台异步把 [fromIndex] 之后的最多 [_nativeWindowSize] 首预解析音源并
+  /// 追加到原生队列，使锁屏后原生层有足够曲目可连续推进。
+  ///
+  /// 解析失败的曲目直接跳过（原生队列不能有空洞），映射表随之只记录成功项。
+  /// 每次追加前后都校验切歌序号与队列实例：期间用户切了歌/重建了播放器，
+  /// 本次填充即刻作废，避免污染新队列（旧异步任务回写新状态）。
+  Future<void> _fillQueueAhead(int fromIndex, ConcatenatingAudioSource queue) async {
+    final end = (fromIndex + _nativeWindowSize).clamp(0, _queue.length);
+    if (end <= fromIndex + 1) return;
+    final candidates = <int>[];
+    for (var i = fromIndex + 1; i < end; i++) {
+      candidates.add(i);
     }
+    // 随机模式：窗口内顺序也打乱，原生层按打乱后的顺序连续播放。
+    if (_playMode == PlayMode.shuffle) candidates.shuffle(_random);
+
+    final seq = _playSeq;
+    // 并发解析，结果按 candidates 顺序落位，保证队列顺序确定。
+    final results = await Future.wait<String?>(
+      candidates.map((i) async {
+        try {
+          final u = await _resolveUrl(_queue[i].id).timeout(_sourceTimeout);
+          return (u == null || u.isEmpty) ? null : u;
+        } catch (_) {
+          return null;
+        }
+      }),
+    );
+    // 过期校验：已被新切歌取代，或队列实例已换（重建/清空），丢弃本次结果。
+    if (seq != _playSeq || !identical(_nativeQueue, queue)) return;
+    for (var k = 0; k < results.length; k++) {
+      final url = results[k];
+      if (url == null) continue;
+      try {
+        await queue.add(_audioSourceOf(url));
+        if (seq != _playSeq || !identical(_nativeQueue, queue)) return;
+        _nativeQueueSongIndex.add(candidates[k]);
+      } catch (_) {
+        // 单首追加失败不影响其余曲目，跳过即可。
+      }
+    }
+    _log('native[fill] 队列已填充至 ${_nativeQueueSongIndex.length} 首 '
+        '(mode=$_playMode)');
+  }
+
+  /// 原生队列推进到下一曲时同步 Dart 侧状态。
+  ///
+  /// 原生层自己切歌不会走 [_doPlayAt]，因此队列下标、媒体项、历史、统计
+  /// 都要在这里补上；否则 UI 会停在上一首、历史漏记。锁屏期间此回调可能
+  /// 不执行，但音频已连续，回前台由 reactivateForForeground 兜底对账。
+  void _onNativeIndex(int? index) {
+    if (index == null || index < 0 || index >= _nativeQueueSongIndex.length) {
+      return;
+    }
+    final songIndex = _nativeQueueSongIndex[index];
+    if (songIndex < 0 || songIndex >= _queue.length) return;
+    if (songIndex == _queueIndex) return; // 初始事件 / 尚未真正推进
+    final song = _queue[songIndex];
+    _queueIndex = songIndex;
+    _current = song;
+    _loadedSongId = song.id;
+    _loadedAt = DateTime.now();
+    _suspectStall = false;
+    _emitQueue();
+    mediaItem.add(MediaItem(
+      id: song.id.toString(),
+      title: song.name,
+      artist: song.artistName,
+      album: song.album.name,
+      duration: Duration(milliseconds: song.duration),
+      artUri: song.coverUrl.isEmpty
+          ? null
+          : Uri.tryParse(song.coverUrl.contains('music.126.net')
+              ? song.coverUrl.replaceFirst('https://', 'http://')
+              : song.coverUrl.replaceFirst('http://', 'https://')),
+    ));
+    _endPreparing();
+    onSongStarted?.call(song);
+    _songStartedController.add(song);
+    _log('native[advance] 原生推进到 ${song.id} (queueIndex=$songIndex)');
   }
 
   /// 解析音源（缓存 + 并发去重）。命中未过期缓存直接返回；进行中的同 id
@@ -1152,10 +1297,14 @@ class NcmAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
     _processingSub?.cancel();
     _positionSub?.cancel();
     _bufferedSub?.cancel();
+    _nativeIndexSub?.cancel();
     _playbackSub = null;
     _processingSub = null;
     _positionSub = null;
     _bufferedSub = null;
+    _nativeIndexSub = null;
+    _nativeQueue = null;
+    _nativeQueueSongIndex = [];
     final old = _player;
     try {
       await old.stop().timeout(const Duration(seconds: 2));
@@ -1333,6 +1482,24 @@ class NcmAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
   Future<void> reactivateForForeground() async {
     final song = _current;
     if (song == null || _queue.isEmpty) return;
+
+    // ⓪ 原生队列对账：锁屏期间 Dart isolate 被挂起，原生 AVQueuePlayer 已
+    //    自行推进若干曲，但 _onNativeIndex 回调可能未执行，Dart 侧队列下标
+    //    仍停在旧曲。回前台第一时间用原生当前 index 校正，避免 UI/历史/
+    //    断点快照错位，也避免 play() 误判音源归属。
+    final nativeIdx = _player.currentIndex;
+    if (nativeIdx != null &&
+        nativeIdx >= 0 &&
+        nativeIdx < _nativeQueueSongIndex.length) {
+      final syncedIndex = _nativeQueueSongIndex[nativeIdx];
+      if (syncedIndex != _queueIndex &&
+          syncedIndex >= 0 &&
+          syncedIndex < _queue.length) {
+        _log('resume[native] 原生已推进 ${_queueIndex}→$syncedIndex，对账');
+        _onNativeIndex(nativeIdx);
+      }
+    }
+
     final loadedAge =
         _loadedAt == null ? null : DateTime.now().difference(_loadedAt!);
     // 真机复现（OPPO/ColorOS 长后台）时这行日志就是断点判据：playing /
@@ -1388,6 +1555,24 @@ class NcmAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
     // ⑤ 看起来在播：确认进度是否真推进，未推进（假播放）则重建。
     if (_player.playing) {
       unawaited(_confirmPlaybackStarted(song, _pauseEpoch, _player.position));
+    }
+  }
+
+  /// 系统媒体键（蓝牙耳机、车载面板、锁屏与通知栏）的统一入口。
+  /// audio_service 会把 MEDIA_BUTTON / MPRemoteCommandCenter 转成 click 回调；
+  /// 这里显式复用 UI 的操作入口，避免依赖基类读取可能滞后的 playbackState，
+  /// 导致假播放/装载窗口里按播放键被误判成暂停而变成 no-op。
+  @override
+  Future<void> click([MediaButton button = MediaButton.media]) async {
+    _log('remote[button] ${button.name} uiPlaying=$uiPlaying '
+        'actual=$_actualPlaying');
+    switch (button) {
+      case MediaButton.media:
+        await togglePlayPause();
+      case MediaButton.next:
+        await skipToNext();
+      case MediaButton.previous:
+        await skipToPrevious();
     }
   }
 
