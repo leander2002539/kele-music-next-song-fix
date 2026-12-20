@@ -1,0 +1,50 @@
+name: Build iOS IPA (后台切歌修复版)
+
+# 手动触发即可，产出未签名 IPA，直接给巨魔 TrollStore 安装
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-ios:
+    name: 编译未签名 IPA
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.47.7'
+          channel: stable
+          cache: true
+
+      - name: 准备运行时配置
+        run: |
+          mkdir -p assets/config
+          printf '%s\n' '{' '"baseUrl": "https://music.2000321.xyz",' '"apiKey": "",' '"connectTimeoutMs": 15000,' '"receiveTimeoutMs": 20000' '}' > assets/config/app_config.json
+          cat assets/config/app_config.json
+
+      - name: 拉依赖
+        run: flutter pub get
+
+      - name: 静态分析（仅记录，不阻断编译）
+        run: flutter analyze || true
+
+      - name: 编译（不签名）
+        run: flutter build ios --release --no-codesign
+
+      - name: 打包标准 IPA（Payload/Runner.app）
+        run: |
+          set -euo pipefail
+          mkdir -p Payload
+          cp -r build/ios/iphoneos/Runner.app Payload/
+          zip -qr kele-music-2.1.0-fixed.ipa Payload
+          ls -lh kele-music-2.1.0-fixed.ipa
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: kele-ios-ipa
+          path: kele-music-2.1.0-fixed.ipa
+          if-no-files-found: error
