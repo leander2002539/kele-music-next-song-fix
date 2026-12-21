@@ -1,15 +1,19 @@
 import 'dart:async';
 
 import 'package:audio_service/audio_service.dart';
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'app/app.dart';
+import 'core/constants.dart';
 import 'core/download_registry.dart';
+import 'core/launch_action.dart';
 import 'core/local_store.dart';
 import 'core/notification_permission.dart';
 import 'data/api_client.dart';
 import 'data/app_config.dart';
 import 'data/auth_repository.dart';
+import 'data/auto_play_on_launch.dart';
 import 'data/player_repository.dart';
 import 'providers.dart';
 
@@ -91,11 +95,26 @@ Future<void> _bootstrap() async {
   handler.onSongLoaded = (song, url) {
     container.read(playbackCacheProvider.notifier).cacheSong(song, url);
   };
+  // 直链过期根治：原生队列预加载时先把网络直链物化成本地 file:// 再入队。
+  // 本地文件永不过期，锁屏再久播到靠后曲目也不会因直链 403 卡住。
+  handler.materializeSource = (songId, url) =>
+      container.read(playbackCacheProvider.notifier).materialize(songId, url);
   // 断点续听：先把 cookie 恢复到 api（否则恢复装载 VIP 曲会因无登录态失败），
   // 再读 queueSnapshotProvider 触发「上次播放队列 → 暂停态」的启动恢复。
   // AuthNotifier._init 后续会再 init 一次（幂等），此处仅为恢复时序提前就绪。
   await auth.init();
   container.read(queueSnapshotProvider);
+  // Android 上冷启动时若还没真正出过声，系统可能仍把蓝牙/耳机媒体键派发给
+  // 上一个媒体会话，表现为按播放/上下曲都没反应。短暂播放一段静音，让系统
+  // 把媒体键路由到本 App 的媒体会话；iOS 由后台音频与 MPRemoteCommandCenter
+  // 处理，无需也不支持这一步。
+  if (!kIsWeb && defaultTargetPlatform == TargetPlatform.android) {
+    try {
+      await AudioService.androidForceEnableMediaButtons();
+    } catch (e) {
+      debugPrint('[player] enable android media buttons failed: $e');
+    }
+  }
   // iOS 实时活动（灵动岛 / 锁屏）：常驻监听播放状态；非 iOS 平台自动 no-op。
   container.read(liveActivityControllerProvider);
   // 收听统计：启动即常驻（每秒累计 + 定时落盘），不依赖用户是否进过统计页。
@@ -104,6 +123,74 @@ Future<void> _bootstrap() async {
     container: container,
     child: const MyApp(),
   ));
+  // 冷启动自动播放（设置 → 播放开关 / 桌面快捷方式）：放到首帧之后再决定，
+  // 一是 AppShell 已订阅提示通道、失败提示不会丢，二是给队列恢复留出准备
+  // 时间，避免与 restoreQueue 的音源装载抢跑。
+  unawaited(Future<void>.delayed(const Duration(milliseconds: 600))
+      .then((_) => _autoPlayAfterLaunch(container, api, auth)));
+}
+
+/// 冷启动自动播放入口：快捷方式优先，其次看设置开关。
+///
+/// 口径：断点在有效期内 → 续播；否则播今日推荐（未登录/失败降级公开歌单）。
+/// 快捷方式（「播放今日推荐」）是用户显式点击，绕开开关且强制播推荐。
+Future<void> _autoPlayAfterLaunch(
+  ProviderContainer container,
+  NcmApi api,
+  AuthRepository auth,
+) async {
+  // App 已在运行时再次点击快捷方式（onNewIntent）。
+  LaunchAction.listen((action) {
+    if (action == LaunchAction.playDaily) {
+      unawaited(_playRecommendNow(container, api, auth));
+    }
+  });
+  final action = await LaunchAction.consume();
+  if (action == LaunchAction.playDaily) {
+    await _playRecommendNow(container, api, auth);
+    return;
+  }
+  if (!container.read(playbackSettingsProvider).autoPlayOnLaunch) return;
+  final result = await autoPlayOnLaunch(
+    handler: container.read(audioHandlerProvider),
+    api: api,
+    authenticated: auth.isLoggedIn,
+    enabled: true,
+    resumeAvailable: hasResumableQueueSnapshot(kAutoPlayResumeWindow),
+  );
+  _handleAutoPlayResult(container, result);
+}
+
+/// 快捷方式动作：无视开关，直接起播今日推荐。
+Future<void> _playRecommendNow(
+  ProviderContainer container,
+  NcmApi api,
+  AuthRepository auth,
+) async {
+  final result = await autoPlayOnLaunch(
+    handler: container.read(audioHandlerProvider),
+    api: api,
+    authenticated: auth.isLoggedIn,
+    enabled: true,
+    resumeAvailable: false,
+    forceRecommend: true,
+  );
+  _handleAutoPlayResult(container, result);
+}
+
+/// 自动播放收尾：起播今日推荐则亮出 5 秒「停止」轻条；失败给一条轻提示。
+void _handleAutoPlayResult(
+  ProviderContainer container,
+  LaunchAutoPlayResult result,
+) {
+  if (result == LaunchAutoPlayResult.recommend) {
+    container.read(launchAutoPlayBarProvider.notifier).state = true;
+    Timer(const Duration(seconds: 5), () {
+      container.read(launchAutoPlayBarProvider.notifier).state = false;
+    });
+  } else if (result == LaunchAutoPlayResult.failed) {
+    container.read(audioHandlerProvider).notifyUser('今日推荐暂时拉不到，请检查网络或稍后重试');
+  }
 }
 
 void main() {
