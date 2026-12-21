@@ -109,6 +109,14 @@ class NcmAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
   /// 因此窗口大小的真正约束是「URL 从解析到播到的间隔」，24 首留足余量。
   static const int _nativeWindowSize = 24;
 
+  /// 单首音源物化（下载整首落盘）的超时。比单曲 URL 解析宽松——下载受
+  /// 文件大小与网速影响，超时只让该首退回网络直链，不拖垮整批填充。
+  static const Duration _materializeTimeout = Duration(seconds: 45);
+
+  /// 物化的并发下载度：每批同时下载几首。太大易触发网易云风控/打满带宽，
+  /// 太小则填充窗口慢。3 是流畅度与稳健的折中。
+  static const int _materializeConcurrency = 3;
+
   /// 滚动补充阈值：原生队列剩余未播曲目少于该值时，Dart 活跃时补充一批。
   static const int _refillThreshold = 6;
 
@@ -127,6 +135,15 @@ class NcmAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
   /// 正常起播与断点恢复装载两条路径都会触发；[url] 为最终装载用的音源
   /// （网络直链或本地 file://）。
   void Function(Song song, String url)? onSongLoaded;
+
+  /// 音源物化回调（main 注入）：把可能过期的网络直链下载成应用内本地文件，
+  /// 返回可供 AVPlayer 长期反复播放的 file:// 路径。
+  ///
+  /// 直链过期根治：原生队列预加载的曲目若只存网络直链，锁屏超过 20 分钟后
+  /// 播到它们时直链已失效，AVPlayer 分段请求 403 导致「当前曲播到一半卡住」。
+  /// 预加载时先经此回调落盘为本地文件，队列里全是 file://，永不过期。
+  /// 返回 null 表示物化失败（无网络/无空间），调用方退回原网络直链。
+  Future<String?> Function(int songId, String url)? materializeSource;
 
   /// 成功开播广播流（收听统计等第二订阅方使用）。
   /// 用广播流而不是再挂一个回调：`onSongStarted` 已被播放历史独占，
@@ -219,6 +236,11 @@ class NcmAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
   /// 音源获取超时上限（解析直链、装载音源各一步）。超时即回滚乐观播放态、
   /// 撤下 loading 并提示，避免「按钮显示在播、实际永远没声音」。
   static const Duration _sourceTimeout = Duration(seconds: 12);
+
+  /// 装载音源（含物化下载整首）的超时。物化一首歌需下载几 MB，可能超过
+  /// 12 秒的纯解析超时，故单独放宽到 60 秒（>物化超时 45 秒），避免把
+  /// 正在下载的物化误判为失败、进而触发强刷重试再下一遍。
+  static const Duration _loadTimeout = Duration(seconds: 60);
 
   /// 乐观播放意图：用户点播放/暂停后立即写 UI，不等网络与底层起播。
   /// null = 无覆盖（按钮完全跟随真实播放态）。仅在以下时机清除/翻转：
@@ -697,9 +719,23 @@ class NcmAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
   /// 保证起播延迟不变；后续曲目由 [_fillQueueAhead] 后台异步追加。
   /// 这样锁屏后即便 Dart isolate 被挂起，原生层也能在当前曲播完后自动推进
   /// 下一曲，无需等待 Dart 的 completed 回调。
-  Future<void> _loadSource(String url) async {
+  Future<void> _loadSource(String url, {int? songId}) async {
+    // 直链过期根治：首曲同样先物化成本地文件再入队（当前曲播到一半卡住
+    // 也是直链过期导致）。失败退回原直链，不影响起播。
+    var playable = url;
+    if (!url.startsWith('file:')) {
+      final materializer = materializeSource;
+      final id = songId ?? _current?.id;
+      if (materializer != null && id != null) {
+        try {
+          final local = await materializer(id, url)
+              .timeout(_materializeTimeout);
+          if (local != null && local.isNotEmpty) playable = local;
+        } catch (_) {}
+      }
+    }
     final queue = ConcatenatingAudioSource(
-      children: [_audioSourceOf(url)],
+      children: [_audioSourceOf(playable)],
       useLazyPreparation: true,
     );
     _nativeQueue = queue;
@@ -745,17 +781,39 @@ class NcmAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
       // 随机模式：窗口内顺序也打乱，原生层按打乱后的顺序连续播放。
       if (_playMode == PlayMode.shuffle) candidates.shuffle(_random);
 
-      // 并发解析，结果按 candidates 顺序落位，保证队列顺序确定。
-      final results = await Future.wait<String?>(
-        candidates.map((i) async {
-          try {
-            final u = await _resolveUrl(_queue[i].id).timeout(_sourceTimeout);
-            return (u == null || u.isEmpty) ? null : u;
-          } catch (_) {
-            return null;
-          }
-        }),
-      );
+      // 解析 + 物化。直链过期根治：先把网络直链下载成 file:// 本地文件再
+      // 入队，队列里全是本地文件，锁屏再久也不受网易云直链 ≈20 分钟有效期
+      // 影响。物化是整首下载，限制并发度（每批 [_materializeConcurrency] 首，
+      // 批间串行）避免一次性下载 24 首打满带宽/内存或触发网易云风控。
+      final results = <String?>[];
+      for (var base = 0; base < candidates.length; base += _materializeConcurrency) {
+        if (seq != _playSeq || !identical(_nativeQueue, queue)) return;
+        final end = (base + _materializeConcurrency).clamp(0, candidates.length);
+        final batch = candidates.sublist(base, end);
+        results.addAll(await Future.wait<String?>(
+          batch.map((i) async {
+            try {
+              final u = await _resolveUrl(_queue[i].id).timeout(_sourceTimeout);
+              if (u == null || u.isEmpty) return null;
+              // 本地文件（已下载/已缓存）直接入队；网络直链先物化落盘。
+              if (u.startsWith('file:')) return u;
+              final materializer = materializeSource;
+              if (materializer == null) return u;
+              final String? local;
+              try {
+                local = await materializer(_queue[i].id, u)
+                    .timeout(_materializeTimeout);
+              } catch (_) {
+                local = null;
+              }
+              // 物化成功用本地文件，失败退回原直链（至少本首还能播）。
+              return (local != null && local.isNotEmpty) ? local : u;
+            } catch (_) {
+              return null;
+            }
+          }),
+        ));
+      }
       // 过期校验：已被新切歌取代，或队列实例已换（重建/清空），丢弃本次结果。
       if (seq != _playSeq || !identical(_nativeQueue, queue)) return;
       for (var k = 0; k < results.length; k++) {
@@ -974,7 +1032,7 @@ class NcmAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
         throw const ApiException(null, '该歌曲暂无可用音源（可能是版权限制）');
       }
       try {
-        await _loadSource(url).timeout(_sourceTimeout);
+        await _loadSource(url, songId: song.id).timeout(_loadTimeout);
       } on TimeoutException {
         // 超时不再走「强刷重试」，直接交给外层超时回滚，避免总等待翻倍。
         rethrow;
@@ -987,7 +1045,7 @@ class NcmAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
         if (seq != _playSeq) return;
         if (fresh == null || fresh.isEmpty) rethrow;
         url = fresh;
-        await _loadSource(url).timeout(_sourceTimeout);
+        await _loadSource(url, songId: song.id).timeout(_loadTimeout);
       }
       if (seq != _playSeq) return;
       _loadedSongId = song.id;
@@ -1294,7 +1352,7 @@ class NcmAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
         _log('recover[abort] 无可装载音源');
         return false;
       }
-      await _loadSource(url).timeout(_sourceTimeout);
+      await _loadSource(url, songId: song.id).timeout(_loadTimeout);
       _loadedUrl = url;
       _loadedSongId = song.id;
       _loadedAt = DateTime.now();
