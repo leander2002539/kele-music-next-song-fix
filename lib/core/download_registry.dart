@@ -3,7 +3,7 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 
-import 'package:flutter/foundation.dart' show kIsWeb;
+import 'package:flutter/foundation.dart' show debugPrint, kIsWeb;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:path_provider/path_provider.dart';
 
@@ -287,8 +287,11 @@ class PlaybackCacheNotifier
     extends StateNotifier<Map<int, PlaybackCacheEntry>> {
   static const _storeKey = 'playback_cache_v1';
   static const _subDir = 'playback_cache';
-  static const int kMaxEntries = 20; // LRU 数量上限
-  static const int kMaxBytes = 256 * 1024 * 1024; // 硬性磁盘配额 256MB
+  // 原生队列窗口（player_repository 的 _nativeWindowSize=24）会把后续曲目
+  // 物化进本缓存。上限须 > 窗口，否则填充新曲目时最旧的（可能正在播）被
+  // 淘汰删文件，导致播放中断。32 覆盖 24 首 + 余量。
+  static const int kMaxEntries = 32; // LRU 数量上限
+  static const int kMaxBytes = 512 * 1024 * 1024; // 硬性磁盘配额 512MB
 
   final Ref _ref;
   PlaybackCacheNotifier(this._ref) : super(_load());
@@ -337,6 +340,50 @@ class PlaybackCacheNotifier
     if (state.containsKey(song.id)) return; // 已缓存，跳过
     unawaited(_fetchAndStore(song, url));
   }
+
+  /// 物化音源：把网络直链下载成本地文件并同步返回 file:// 路径，供原生
+  /// 队列预加载使用（直链 ≈20 分钟过期，本地文件不会过期，根治锁屏长时间
+  /// 播放到靠后曲目时「播到一半卡住」）。
+  ///
+  /// 与 [cacheSong] 的区别：本方法 await 下载完成并回传路径；cacheSong 是
+  /// fire-and-forget。命中已缓存 / 已显式下载时直接返回现成路径，不重复下载。
+  /// 失败返回 null，调用方退回原网络直链。
+  Future<String?> materialize(int songId, String url) async {
+    if (kIsWeb) return null;
+    if (url.startsWith('file:')) return url;
+    // 显式下载：复用其应用内缓存文件。
+    final downloaded = _ref.read(downloadRegistryProvider)[songId];
+    if (downloaded?.localPath != null) {
+      try {
+        if (File(downloaded!.localPath!).existsSync()) {
+          return Uri.file(downloaded.localPath!).toString();
+        }
+      } catch (_) {}
+    }
+    // 透明播放缓存命中：直接复用。
+    final existing = resolvePlaybackPath(songId);
+    if (existing != null) return Uri.file(existing).toString();
+    // 下载字节并落盘。过期直链即使返回 200，内容是错误页而非音频，
+    // 体积极小——用最小字节阈值挡掉，避免把错误页存成损坏的 mp3。
+    final bytes = await rawHttpGet(url);
+    if (bytes == null || bytes.length < 10 * 1024) return null;
+    final path = await _saveFile(songId, bytes);
+    if (path == null) return null;
+    final next = Map<int, PlaybackCacheEntry>.from(state);
+    next[songId] = PlaybackCacheEntry(
+      songId: songId,
+      localPath: path,
+      sizeBytes: bytes.length,
+      cachedAt: DateTime.now(),
+    );
+    state = next;
+    _trim();
+    _persist();
+    _log('materialize[$songId] ${bytes.length} bytes -> file://');
+    return Uri.file(path).toString();
+  }
+
+  void _log(String msg) => debugPrint('[PlaybackCache] $msg');
 
   Future<void> _fetchAndStore(Song song, String url) async {
     // 仅对真实网络音源落盘：已走本地文件的（下载/播放缓存命中）url 为 file://，
