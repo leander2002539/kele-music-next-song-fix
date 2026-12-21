@@ -103,9 +103,17 @@ class NcmAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
   StreamSubscription<int?>? _nativeIndexSub;
 
   /// 单次预加载的曲目数。锁屏挂起期间 Dart 无法补充队列，故取一个能覆盖
-  /// 典型锁屏时长的值（8 首 ≈ 30 分钟）。受网易云直链有效期（约 20 分钟）
-  /// 限制，过大的窗口末段音源可能在播到前过期，8 是覆盖与失效的折中。
-  static const int _nativeWindowSize = 8;
+  /// 典型锁屏时长的值。实测 8 首（≈30 分钟）音源在播到时均有效，说明直链
+  /// 有效期足够长，故把窗口调大到 24 首（≈90 分钟）以覆盖更长的锁屏场景。
+  /// 每首歌在真正播到前才由 AVQueuePlayer 发起请求，预解析只是拿到 URL 字符串，
+  /// 因此窗口大小的真正约束是「URL 从解析到播到的间隔」，24 首留足余量。
+  static const int _nativeWindowSize = 24;
+
+  /// 滚动补充阈值：原生队列剩余未播曲目少于该值时，Dart 活跃时补充一批。
+  static const int _refillThreshold = 6;
+
+  /// 正在填充队列的标志，防止并发重复填充。
+  bool _queueFilling = false;
 
   /// 音源解析回调（main 注入 api.songUrl），handler 不直接依赖 HTTP 层。
   Future<String?> Function(int songId)? urlResolver;
@@ -718,42 +726,66 @@ class NcmAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
   /// 每次追加前后都校验切歌序号与队列实例：期间用户切了歌/重建了播放器，
   /// 本次填充即刻作废，避免污染新队列（旧异步任务回写新状态）。
   Future<void> _fillQueueAhead(int fromIndex, ConcatenatingAudioSource queue) async {
-    final end = (fromIndex + _nativeWindowSize).clamp(0, _queue.length);
-    if (end <= fromIndex + 1) return;
-    final candidates = <int>[];
-    for (var i = fromIndex + 1; i < end; i++) {
-      candidates.add(i);
-    }
-    // 随机模式：窗口内顺序也打乱，原生层按打乱后的顺序连续播放。
-    if (_playMode == PlayMode.shuffle) candidates.shuffle(_random);
-
+    if (_queueFilling) return;
+    _queueFilling = true;
     final seq = _playSeq;
-    // 并发解析，结果按 candidates 顺序落位，保证队列顺序确定。
-    final results = await Future.wait<String?>(
-      candidates.map((i) async {
-        try {
-          final u = await _resolveUrl(_queue[i].id).timeout(_sourceTimeout);
-          return (u == null || u.isEmpty) ? null : u;
-        } catch (_) {
-          return null;
-        }
-      }),
-    );
-    // 过期校验：已被新切歌取代，或队列实例已换（重建/清空），丢弃本次结果。
-    if (seq != _playSeq || !identical(_nativeQueue, queue)) return;
-    for (var k = 0; k < results.length; k++) {
-      final url = results[k];
-      if (url == null) continue;
-      try {
-        await queue.add(_audioSourceOf(url));
-        if (seq != _playSeq || !identical(_nativeQueue, queue)) return;
-        _nativeQueueSongIndex.add(candidates[k]);
-      } catch (_) {
-        // 单首追加失败不影响其余曲目，跳过即可。
+    try {
+      // 起点 = 已入队最远一首之后。初始时 _nativeQueueSongIndex 仅含当前曲，
+      // 因此 start = fromIndex+1；滚动补充时从队尾继续往后，形成滑动窗口。
+      final lastQueued = _nativeQueueSongIndex.isEmpty
+          ? fromIndex
+          : _nativeQueueSongIndex.last;
+      final start = lastQueued + 1;
+      final end = (start + _nativeWindowSize - 1).clamp(0, _queue.length);
+      if (end <= start) return;
+      final candidates = <int>[];
+      for (var i = start; i < end; i++) {
+        candidates.add(i);
       }
+      // 随机模式：窗口内顺序也打乱，原生层按打乱后的顺序连续播放。
+      if (_playMode == PlayMode.shuffle) candidates.shuffle(_random);
+
+      // 并发解析，结果按 candidates 顺序落位，保证队列顺序确定。
+      final results = await Future.wait<String?>(
+        candidates.map((i) async {
+          try {
+            final u = await _resolveUrl(_queue[i].id).timeout(_sourceTimeout);
+            return (u == null || u.isEmpty) ? null : u;
+          } catch (_) {
+            return null;
+          }
+        }),
+      );
+      // 过期校验：已被新切歌取代，或队列实例已换（重建/清空），丢弃本次结果。
+      if (seq != _playSeq || !identical(_nativeQueue, queue)) return;
+      for (var k = 0; k < results.length; k++) {
+        final url = results[k];
+        if (url == null) continue;
+        try {
+          await queue.add(_audioSourceOf(url));
+          if (seq != _playSeq || !identical(_nativeQueue, queue)) return;
+          _nativeQueueSongIndex.add(candidates[k]);
+        } catch (_) {
+          // 单首追加失败不影响其余曲目，跳过即可。
+        }
+      }
+      _log('native[fill] 队列已填充至 ${_nativeQueueSongIndex.length} 首 '
+          '(mode=$_playMode)');
+    } finally {
+      _queueFilling = false;
     }
-    _log('native[fill] 队列已填充至 ${_nativeQueueSongIndex.length} 首 '
-        '(mode=$_playMode)');
+  }
+
+  /// 队列剩余缓冲不足时滚动补充（只在 Dart 活跃时有机会执行）。
+  /// 锁屏期间 Dart 常被挂起，故主要靠 [_nativeWindowSize] 的大窗口兜底；
+  /// 一旦 Dart 恢复活跃（原生 index 回调、回前台），立刻把缓冲补满。
+  void _refillQueueIfNeeded(int currentQueueIndex) {
+    final queue = _nativeQueue;
+    if (queue == null || _queueFilling) return;
+    final remaining = _nativeQueueSongIndex.length - 1 - currentQueueIndex;
+    if (remaining <= _refillThreshold) {
+      unawaited(_fillQueueAhead(currentQueueIndex, queue));
+    }
   }
 
   /// 原生队列推进到下一曲时同步 Dart 侧状态。
@@ -791,6 +823,9 @@ class NcmAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
     onSongStarted?.call(song);
     _songStartedController.add(song);
     _log('native[advance] 原生推进到 ${song.id} (queueIndex=$songIndex)');
+    // 缓冲快见底时滚动补充：Dart 活跃（本机未锁屏/刚回前台）时即可续上，
+    // 避免窗口播完后停在最后一曲。
+    _refillQueueIfNeeded(index);
   }
 
   /// 解析音源（缓存 + 并发去重）。命中未过期缓存直接返回；进行中的同 id
@@ -1499,6 +1534,9 @@ class NcmAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
         _onNativeIndex(nativeIdx);
       }
     }
+    // 回前台 Dart 已活跃：无论是否发生对账，都尝试把原生队列缓冲补满，
+    // 补上锁屏期间无法滚动补充的缺口（下次锁屏才有足够曲目连播）。
+    _refillQueueIfNeeded(_player.currentIndex ?? 0);
 
     final loadedAge =
         _loadedAt == null ? null : DateTime.now().difference(_loadedAt!);
