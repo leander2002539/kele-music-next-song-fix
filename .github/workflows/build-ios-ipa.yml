@@ -3,6 +3,17 @@ name: Build iOS IPA (后台切歌修复版)
 # 手动触发即可，产出未签名 IPA，直接给巨魔 TrollStore 安装
 on:
   workflow_dispatch:
+    inputs:
+      runner:
+        description: '编译机器（排队被取消就换一个重跑）'
+        required: true
+        type: choice
+        default: macos-15
+        options:
+          - macos-15
+          - macos-latest
+          - macos-15-intel
+          - macos-26-intel
 
 permissions:
   contents: read
@@ -10,7 +21,7 @@ permissions:
 jobs:
   build-ios:
     name: 编译未签名 IPA
-    runs-on: macos-latest
+    runs-on: ${{ inputs.runner || 'macos-15' }}
     steps:
       - uses: actions/checkout@v4
 
