@@ -799,7 +799,7 @@ class NcmAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
               if (u.startsWith('file:')) return u;
               final materializer = materializeSource;
               if (materializer == null) return u;
-              final String? local;
+              String? local;
               try {
                 local = await materializer(_queue[i].id, u)
                     .timeout(_materializeTimeout);
