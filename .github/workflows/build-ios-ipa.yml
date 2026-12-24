@@ -8,7 +8,7 @@ on:
         description: '编译机器（排队被取消就换一个重跑）'
         required: true
         type: choice
-        default: macos-15
+        default: macos-15-intel
         options:
           - macos-15
           - macos-latest
@@ -43,14 +43,32 @@ jobs:
       - name: 静态分析（仅记录，不阻断编译）
         run: flutter analyze || true
 
-      - name: 编译（不签名）
-        run: flutter build ios --release --no-codesign
-
-      - name: 打包标准 IPA（Payload/Runner.app）
+      - name: 关闭 Xcode 签名要求（未签名包供巨魔安装）
         run: |
           set -euo pipefail
+          python3 - <<'PY'
+          p = "ios/Runner.xcodeproj/project.pbxproj"
+          s = open(p, encoding="utf-8").read()
+          s = s.replace(
+              '"CODE_SIGN_IDENTITY[sdk=iphoneos*]" = "iPhone Developer";',
+              'CODE_SIGNING_ALLOWED = NO;\n\t\t\t\tCODE_SIGNING_REQUIRED = NO;')
+          s = s.replace("CODE_SIGN_STYLE = Automatic;", "CODE_SIGN_STYLE = Manual;")
+          open(p, "w", encoding="utf-8").write(s)
+          PY
+          grep -n "CODE_SIGNING_ALLOWED\|CODE_SIGN_STYLE" ios/Runner.xcodeproj/project.pbxproj
+
+      - name: 编译（不签名）
+        run: flutter build ios --release --no-codesign || true
+
+      - name: 校验产物并打包标准 IPA（Payload/Runner.app）
+        run: |
+          set -euo pipefail
+          app="build/ios/iphoneos/Runner.app"
+          test -f "$app/Runner" || { echo "::error::Runner.app 未生成，编译确实失败"; exit 1; }
+          xcrun lipo "$app/Runner" -verify_arch arm64
           mkdir -p Payload
-          cp -r build/ios/iphoneos/Runner.app Payload/
+          rm -rf Payload/Runner.app
+          cp -r "$app" Payload/
           zip -qr kele-music-2.1.0-fixed.ipa Payload
           ls -lh kele-music-2.1.0-fixed.ipa
 
